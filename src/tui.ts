@@ -1,7 +1,9 @@
 import type { Api, Model, MutableModels } from "@earendil-works/pi-ai";
 import {
 	CombinedAutocompleteProvider,
+	type Component,
 	Container,
+	decodePrintableKey,
 	Editor,
 	type EditorTheme,
 	Key,
@@ -27,7 +29,7 @@ import { exportSessionHtml } from "./export.ts";
 import { formatMeterLine, runTurn } from "./loop.ts";
 import { Session } from "./session.ts";
 import { Snapshots } from "./snapshot.ts";
-import type { BackendSpec, CacheRetentionMode, EffortLevel, SessionConfig } from "./types.ts";
+import { assert, type BackendSpec, type CacheRetentionMode, type EffortLevel, type SessionConfig } from "./types.ts";
 
 const ansi = {
 	reset: (s: string) => s,
@@ -290,22 +292,17 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 			appendInfo(`${title}: no items available.`, ansi.yellow);
 			return;
 		}
-		const box = new Container();
-		const titleTxt = new Text(ansi.bold(ansi.cyan(title)) + ansi.gray("  (↑/↓ pick, Enter confirm, Esc cancel)"), 1, 0);
-		const list = new SelectList(items, Math.min(12, items.length), SELECT_THEME);
-		list.onSelect = (item) => {
-			tui.hideOverlay();
-			tui.setFocus(editor);
-			onPick(item);
-		};
-		list.onCancel = () => {
+		const close = () => {
 			tui.hideOverlay();
 			tui.setFocus(editor);
 			tui.requestRender();
 		};
-		box.addChild(titleTxt);
-		box.addChild(list);
-		tui.showOverlay(box, { anchor: "center", width: "80%", maxHeight: "70%" });
+		const picker = new Picker(title, items, (item) => {
+			close();
+			onPick(item);
+		}, close);
+		tui.showOverlay(picker, { anchor: "center", width: "80%", maxHeight: "70%" });
+		assert(tui.hasOverlay(), "picker overlay must be visible after showOverlay");
 	};
 
 	const handleSlashCommand = async (raw: string): Promise<boolean> => {
@@ -365,7 +362,7 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 				return true;
 			}
 			const avail = await models.getAvailable();
-			const items: SelectItem[] = avail.slice(0, 150).map((m) => ({
+			const items: SelectItem[] = avail.map((m) => ({
 				value: `${m.provider}/${m.id}`,
 				label: `${m.provider}/${m.id}`,
 				description: `ctx ${Math.round((m.contextWindow || 0) / 1000)}k`,
@@ -771,6 +768,89 @@ export async function runTui(opts: TuiOptions): Promise<number> {
 	tui.requestRender(true);
 
 	return exitPromise;
+}
+
+/**
+ * Overlay picker: title + type-to-filter line + SelectList.
+ * The overlay focuses this component, so it must own handleInput and route keys to the list.
+ */
+class Picker implements Component {
+	readonly capturesViewportInput = true;
+	private filter = "";
+	private list: SelectList;
+	private matchCount: number;
+
+	constructor(
+		private readonly title: string,
+		private readonly items: SelectItem[],
+		private readonly onPick: (item: SelectItem) => void,
+		private readonly onCancel: () => void,
+	) {
+		assert(items.length > 0, "Picker requires at least one item");
+		this.list = this.buildList(items);
+		this.matchCount = items.length;
+	}
+
+	private buildList(items: SelectItem[]): SelectList {
+		const list = new SelectList(items, Math.min(12, Math.max(1, items.length)), SELECT_THEME, {
+			maxPrimaryColumnWidth: 64,
+		});
+		list.onSelect = (item) => this.onPick(item);
+		list.onCancel = () => this.onCancel();
+		return list;
+	}
+
+	private refilter(): void {
+		const needle = this.filter.toLowerCase();
+		const terms = needle.split(/\s+/).filter(Boolean);
+		const matched = this.items.filter((it) => {
+			const hay = `${it.label} ${it.value}`.toLowerCase();
+			return terms.every((t) => hay.includes(t));
+		});
+		this.list = this.buildList(matched);
+		this.matchCount = matched.length;
+	}
+
+	handleInput(data: string): void {
+		if (matchesKey(data, Key.escape)) {
+			if (this.filter) {
+				this.filter = "";
+				this.refilter();
+				return;
+			}
+			this.onCancel();
+			return;
+		}
+		if (matchesKey(data, Key.backspace)) {
+			if (this.filter) {
+				this.filter = this.filter.slice(0, -1);
+				this.refilter();
+			}
+			return;
+		}
+		// Kitty/modifyOtherKeys-encoded char, or plain printable bytes (single key or pasted burst).
+		const ch = decodePrintableKey(data) ?? (/^[^\x00-\x1f\x7f]+$/.test(data) ? data : undefined);
+		if (ch !== undefined && ch.length > 0) {
+			this.filter += ch;
+			this.refilter();
+			return;
+		}
+		this.list.handleInput(data);
+	}
+
+	render(width: number): string[] {
+		const hint = ansi.gray("  (type to filter, ↑/↓ pick, Enter confirm, Esc cancel)");
+		const filterLine = this.filter ? `${ansi.yellow("filter›")} ${this.filter}` : ansi.dim("filter› (type to search)");
+		return [
+			truncateToWidth(` ${ansi.bold(ansi.cyan(this.title))}${hint}`, width),
+			truncateToWidth(` ${filterLine}`, width),
+			...(this.matchCount > 0 ? this.list.render(width) : [ansi.gray(`  No matches for "${this.filter}"`)]),
+		];
+	}
+
+	invalidate(): void {
+		this.list.invalidate();
+	}
 }
 
 function makeConfig(
